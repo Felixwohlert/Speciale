@@ -1,0 +1,215 @@
+import numpy as np
+from numba import njit, prange
+
+# consav
+from consav import linear_interp # for linear interpolation
+from consav import golden_section_search
+
+# local modules
+import utility
+
+########
+# keep #
+########
+
+@njit
+def obj_keep(c,h,m,inv_w,grid_a,d_ubar,alpha,rho):
+    """ evaluate bellman equation """
+
+    # a. end-of-period assets
+    a = m-c
+    
+    # b. continuation value
+    w = -1.0/linear_interp.interp_1d(grid_a,inv_w,a)
+
+    # c. total value
+    value_of_choice = utility.func_nopar(c,h,d_ubar,alpha,rho) + w
+
+    return -value_of_choice # we are minimizing
+
+
+@njit(parallel=True)
+def solve_keep(t,sol,par):
+    """solve bellman equation for keepers using nvfi with region dimension"""
+
+    # Loop over both regions
+    for region in range(2):
+
+        # unpack output
+        inv_v = sol.inv_v_keep[region,t]
+        inv_marg_u = sol.inv_marg_u_keep[region,t]
+        c = sol.c_keep[region,t]
+
+        # unpack input
+        inv_w = sol.inv_w[region,t]
+        grid_a = par.grid_a
+        d_ubar = par.d_ubar
+        alpha = par.alpha
+        rho = par.rho
+
+        # loop over outer states
+        for i_z in prange(par.Nz):
+            for i_h in range(par.Nh):
+                
+                # outer states
+                h = par.grid_h[i_h]
+
+                # loop over m state
+                for i_m in range(par.Nm):
+                    
+                    # a. cash-on-hand
+                    m = par.grid_m[i_m]
+                    if i_m == 0:
+                        c[i_z,i_h,i_m] = 0
+                        inv_v[i_z,i_h,i_m] = 0
+                        if par.do_marg_u:
+                            inv_marg_u[i_z,i_h,i_m] = 0        
+                        continue
+
+                    # b. optimal choice
+                    c_low = np.fmin(m/2,1e-8)
+                    c_high = m
+                    c[i_z,i_h,i_m] = golden_section_search.optimizer(obj_keep,c_low,c_high,args=(h,m,inv_w[i_z,i_h],grid_a,d_ubar,alpha,rho),tol=par.tol)
+
+                    # c. optimal value
+                    v = -obj_keep(c[i_z,i_h,i_m],h,m,inv_w[i_z,i_h],grid_a,d_ubar,alpha,rho)
+                    inv_v[i_z,i_h,i_m] = -1/v
+                    if par.do_marg_u:
+                        inv_marg_u[i_z,i_h,i_m] = 1/utility.marg_func_nopar(c[i_z,i_h,i_m],h,d_ubar,alpha,rho)
+
+#######
+# adj #
+#######
+
+@njit
+def obj_adj(s,x,inv_v_keep,grid_h,grid_m):
+    """ evaluate bellman equation """
+
+    # a. cash-on-hand
+    m = x-s
+
+    # b. durables
+    h = s
+    
+    # c. value-of-choice
+    return -linear_interp.interp_2d(grid_h,grid_m,inv_v_keep,h,m)  # we are minimizing
+
+@njit(parallel=True)
+def solve_adj(t,sol,par):
+    """solve bellman equation for adjusters using nvfi with region dimension"""
+
+    # Loop over both regions
+    for region in range(2):
+
+        # unpack output
+        inv_v = sol.inv_v_adj[region,t]
+        inv_marg_u = sol.inv_marg_u_adj[region,t]
+        s = sol.s_adj[region,t]
+        c = sol.c_adj[region,t]
+
+        # unpack input
+        inv_v_keep = sol.inv_v_keep[region,t]
+        c_keep = sol.c_keep[region,t]
+        grid_h = par.grid_h
+        grid_m = par.grid_m
+        d_ubar = par.d_ubar
+        alpha = par.alpha
+        rho = par.rho
+
+        # loop over outer states
+        for i_z in prange(par.Nz):
+                
+            # loop over x state
+            for i_x in range(par.Nx):
+                
+                # a. cash-on-hand
+                x = par.grid_x[i_x]
+                if i_x == 0:
+                    s[i_z,i_x] = 0
+                    c[i_z,i_x] = 0
+                    inv_v[i_z,i_x] = 0
+                    if par.do_marg_u:
+                        inv_marg_u[i_z,i_x] = 0        
+                    continue
+
+                # b. optimal choice
+                s_low = np.fmin(x/2,1e-8)
+                s_high = np.fmin(x,par.h_max)
+                s[i_z,i_x] = golden_section_search.optimizer(obj_adj,s_low,s_high,args=(x,inv_v_keep[i_z],grid_h,grid_m),tol=par.tol)
+
+                # c. optimal value
+                m = x - s[i_z,i_x]
+                c[i_z,i_x] = linear_interp.interp_2d(par.grid_h,par.grid_m,c_keep[i_z],s[i_z,i_x],m)
+                inv_v[i_z,i_x] = -obj_adj(s[i_z,i_x],x,inv_v_keep[i_z],grid_h,grid_m)
+                if par.do_marg_u:
+                    inv_marg_u[i_z,i_x] = 1/utility.marg_func_nopar(c[i_z,i_x],s[i_z,i_x],d_ubar,alpha,rho)
+
+########
+# move #
+########
+
+@njit
+def obj_move(s,x_after_move,inv_v_keep_other,grid_h,grid_m):
+    """ evaluate bellman equation for movers (to OTHER region) """
+
+    # a. cash-on-hand after moving cost
+    m = x_after_move-s
+
+    # b. durables
+    h = s
+    
+    # c. value-of-choice in OTHER region
+    return -linear_interp.interp_2d(grid_h,grid_m,inv_v_keep_other,h,m)  # we are minimizing
+
+@njit(parallel=True)
+def solve_move(t,sol,par):
+    """solve bellman equation for movers using nvfi with region dimension"""
+
+    # Loop over both regions
+    for region in range(2):
+
+        # unpack output for moving FROM current region TO other region
+        inv_v = sol.inv_v_move[region,t]
+        inv_marg_u = sol.inv_marg_u_move[region,t]
+        s = sol.s_move[region,t]
+        c = sol.c_move[region,t]
+
+        # unpack input from OTHER region (where we're moving to)
+        other_region = 1 - region
+        inv_v_keep_other = sol.inv_v_keep[other_region,t]
+        c_keep_other = sol.c_keep[other_region,t]
+        grid_h = par.grid_h
+        grid_m = par.grid_m
+        d_ubar = par.d_ubar
+        alpha = par.alpha
+        rho = par.rho
+
+        # loop over outer states
+        for i_z in prange(par.Nz):
+                
+            # loop over x state
+            for i_x in range(par.Nx):
+                
+                # a. cash-on-hand after moving cost
+                x = par.grid_x[i_x]
+                x_after_move = x - par.kappa
+                
+                if x_after_move <= 0:
+                    s[i_z,i_x] = 0
+                    c[i_z,i_x] = 0
+                    inv_v[i_z,i_x] = 0
+                    if par.do_marg_u:
+                        inv_marg_u[i_z,i_x] = 0        
+                    continue
+
+                # b. optimal choice
+                s_low = np.fmin(x_after_move/2,1e-8)
+                s_high = np.fmin(x_after_move,par.h_max)
+                s[i_z,i_x] = golden_section_search.optimizer(obj_move,s_low,s_high,args=(x_after_move,inv_v_keep_other[i_z],grid_h,grid_m),tol=par.tol)
+
+                # c. optimal value
+                m = x_after_move - s[i_z,i_x]
+                c[i_z,i_x] = linear_interp.interp_2d(par.grid_h,par.grid_m,c_keep_other[i_z],s[i_z,i_x],m)
+                inv_v[i_z,i_x] = -obj_move(s[i_z,i_x],x_after_move,inv_v_keep_other[i_z],grid_h,grid_m)
+                if par.do_marg_u:
+                    inv_marg_u[i_z,i_x] = 1/utility.marg_func_nopar(c[i_z,i_x],s[i_z,i_x],d_ubar,alpha,rho)
