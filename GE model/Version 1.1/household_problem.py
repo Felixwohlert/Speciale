@@ -30,64 +30,58 @@ class HousingModel:
 
 	def solve_dcegm(self):
 		"""Solve household problem backwards using DC-EGM."""
-		
+
 		par = self.par
 		
-		# Extract dimensions
+		# a. Extracting dimensions of grids and time
 		Nz = par.Nz if hasattr(par, 'Nz') else 1
 		T = par.T if hasattr(par, 'T') else par.Tbar
 		Na = par.a_grid.size if hasattr(par, 'a_grid') else par.Na
 		
-		# Access prices from steady state
+		# b. Accessing prices from steady state or parameters if looking at PE
 		r = self.ss.r if hasattr(self.ss, 'r') else par.r
 		w = self.ss.w if hasattr(self.ss, 'w') else 1.0
 		q_u = self.ss.q_u if hasattr(self.ss, 'q_u') else par.q_u
 		q_r = self.ss.q_r if hasattr(self.ss, 'q_r') else par.q_r
 		
-		# Grids
+		# c. Savings grid and numerical quadrature to integrate over income shock
 		savingsgrid = par.a_grid if hasattr(par, 'a_grid') else np.linspace(0.0, par.mmax, par.Na)
-		
-		if par.sigma < np.finfo(float).eps and par.sigma > np.finfo(float).eps:
-			raise ValueError(
-				"Income shocks without taste shocks not supported (discontinuous EV)."
-			)
-
 		quadp = np.linspace(0.5 / par.expn, 1.0 - 0.5 / par.expn, par.expn)
 		quadw = np.ones(par.expn) / par.expn
 		quadstnorm = norm.ppf(quadp)
 
-		# Storage for choice-specific value and policy functions
-		# policy[iz][idc_prev][idc][it] and value[iz][idc_prev][idc][it]
+		# d. Local storage for choice-specific value and policy functions with dimensions T x 2 x 2 x Nz
 		policy = [[[[None for _ in range(T)] for _ in range(2)] for _ in range(2)] for _ in range(Nz)]
 		value = [[[[None for _ in range(T)] for _ in range(2)] for _ in range(2)] for _ in range(Nz)]
 
-		# Loop backwards over periods
+		# e. Main loop over productivity types
 		for iz in range(Nz):
 			z_val = par.z_grid[iz] if hasattr(par, 'z_grid') else 0.0
 			
+			# i. Loop backwards over time from T-1 to 0
 			for it in range(T - 1, -1, -1):
 				
-				# Terminal period
+				# o. In the terminal period, households consume everything they have
 				if it == T - 1:
 					for idc_prev in range(2):
 						for idc in range(2):
 							policy[iz][idc_prev][idc][it] = {
-								"x": np.array([0.0, par.mmax]),
-								"y": np.array([0.0, par.mmax]),
+								"m": np.array([0.0, par.mmax]),
+								"c": np.array([0.0, par.mmax]),
 								"pr_rural": np.array([np.nan, np.nan]),
 							}
 							value[iz][idc_prev][idc][it] = {
-								"x": np.array([0.0, par.mmax]), 
-								"y": np.array([0.0, np.nan])
+								"m": np.array([0.0, par.mmax]), 
+								"v": np.array([0.0, np.nan])
 							}
 					continue
 
-				# Interior periods
+				# oo. Periods before T-1
 				for idc_prev in range(2):  # previous housing type (0=rural, 1=urban)
 					for idc in range(2):    # current housing type (0=rural, 1=urban)
 						
-						# a. compute cash-on-hand grid for next period
-						w1 = self._budget(it, savingsgrid, quadstnorm * par.sigma, idc_prev, idc, r, z=z_val)
+						# a. compute cash-on-hand over the savings grid for next period
+						w1 = self._budget(it, savingsgrid, quadstnorm * par.sigma_psi, idc_prev, idc, r, z=z_val)
 						w1 = np.maximum(par.cfloor, w1)
 
 						# b. Value functions for next period, conditional on current housing type idc
@@ -103,21 +97,22 @@ class HousingModel:
 						c1 = np.zeros((2, w1.size))
 						for idc_next in range(2):
 							c1[idc_next, :] = np.interp(
-								w1.ravel(), policy[iz][idc][idc_next][it + 1]["x"], policy[iz][idc][idc_next][it + 1]["y"]
+								w1.ravel(), policy[iz][idc][idc_next][it + 1]["m"], policy[iz][idc][idc_next][it + 1]["c"]
 							)
 
 						# e. Expected marginal utility
 						mu1 = pr_0 * self._mutil(c1[0, :], 0) + pr_1 * self._mutil(c1[1, :], 1)
 						mu1 = mu1.reshape(w1.shape)  # reshape back to (expn, Na)
-						pr_0_m = np.dot(quadw, pr_0.reshape(w1.shape))     # probability of choosing rural
+						pr_0_m = np.dot(quadw, pr_0.reshape(w1.shape)) # probability of choosing rural computed over the savings grid
 						rhs = np.dot(quadw, mu1 * (1.0 + r))
 						cons0 = self._imutil(par.df * rhs)
-						xgrid = savingsgrid + cons0
-						ygrid = cons0
-						
+						m_grid = savingsgrid + cons0
+						c_grid = cons0
+			
+						# f. Store policy function for current period, housing choice, and productivity type
 						policy[iz][idc_prev][idc][it] = {
-							"x": np.concatenate(([0.0], xgrid)),
-							"y": np.concatenate(([0.0], ygrid)),
+							"m": np.concatenate(([0.0], m_grid)),
+							"c": np.concatenate(([0.0], c_grid)),
 							"pr_rural": np.concatenate(([np.nan], pr_0_m)),
 						}
 
@@ -125,19 +120,28 @@ class HousingModel:
 						ev_vec = self._logsum(vl1)
 						ev_vec = ev_vec.reshape(w1.shape)  # reshape back to (expn, Na)
 						ev = np.dot(quadw, ev_vec)
-						vgrid = self._util(cons0, idc + 1) + par.df * ev
+						v_grid = self._util(cons0, idc + 1) + par.df * ev
 						
 						value[iz][idc_prev][idc][it] = {
-							"x": np.concatenate(([0.0], xgrid)),
-							"y": np.concatenate(([ev[0]], vgrid)),
+							"m": np.concatenate(([0.0], m_grid)),
+							"v": np.concatenate(([ev[0]], v_grid)),
 						}
 		
-		# Store solution
+		# f. Store solution
 		self.policy = policy
 		self.value = value
-		print(f"Solved household problem with DC-EGM for T={T}, Nz={Nz}, Na={Na}")
-		
 		return policy, value
+
+
+
+
+
+
+
+
+
+
+
 
 	# --- preferences ---
 	def _util(self, consumption, housing_type):
@@ -245,21 +249,26 @@ class HousingModel:
 		# idc_prev: housing type in period t (0-based)
 		# idc: housing type in period t+1 (0-based)
 		vf = value[iz][idc_prev][idc][it]
-		if vf is None or len(vf["x"]) < 2:
+		if vf is None or len(vf["m"]) < 2:
 			raise ValueError(f"Value function not available for idc_prev={idc_prev}, idc={idc}, t={it}")
 		x = np.asarray(x)
 		res = np.empty_like(x, dtype=float)
-		xgrid = vf["x"]
-		ygrid = vf["y"]
+		m_grid = vf["m"]
+		v_grid = vf["v"]
 		T = par.T if hasattr(par, 'T') else par.Tbar
-		mask = (x < xgrid[1]) | (it == T - 1)
+		mask = (x < m_grid[1]) | (it == T - 1)
 		# housing_type for util: convert 0-based to 1-based
-		res[mask] = self._util(x[mask], idc + 1) + par.df * ygrid[0]
-		res[~mask] = np.interp(x[~mask], xgrid, ygrid)
+		res[mask] = self._util(x[mask], idc + 1) + par.df * v_grid[0]
+		res[~mask] = np.interp(x[~mask], m_grid, v_grid)
 		return res
 
 
-# --- GE Framework Interface ---
+
+
+
+#################################
+# --- GE Framework Interface ---#
+#################################
 
 def solve_hh_backwards(model):
 	"""
@@ -344,12 +353,12 @@ def _map_to_ge_arrays(model, hh_model, policy, value):
 						it = par.T // 2 if hasattr(par, 'T') else par.Tbar // 2
 						pol = policy[i_z][idc_prev][idc][it]
 						
-						if pol["x"] is not None and len(pol["x"]) > 1:
-							c_choices[idc] = np.interp(m_val, pol["x"], pol["y"])
+						if pol["m"] is not None and len(pol["m"]) > 1:
+							c_choices[idc] = np.interp(m_val, pol["m"], pol["c"])
 						
 						vf = value[i_z][idc_prev][idc][it]
-						if vf["x"] is not None and len(vf["x"]) > 1:
-							v_choices[idc] = np.interp(m_val, vf["x"], vf["y"])
+						if vf["m"] is not None and len(vf["m"]) > 1:
+							v_choices[idc] = np.interp(m_val, vf["m"], vf["v"])
 					
 					# Choice probabilities
 					pr_rural = hh_model._chpr(v_choices.reshape(2, 1)).item()
