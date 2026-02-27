@@ -48,21 +48,19 @@ def housing_investment(par, ini, ss, H_u, H_r, IH_u, IH_r):
 # ==========================================================================
 # 3. Construction firm (housing-construction sector)
 #    Given IH_j, rK, w  →  q_j, K_j, L_j
-#
-#    Production:  IH_j = K_j^mu1 * L_j^mu2 * X_j^(1-mu1-mu2)
-#    FOC_L:       L_j  = q_j * mu2 * IH_j / w
-#    K_j from production function (matching SS derivation):
-#                 K_j  = (IH_j / (L_j^mu2 * X_j^c))^(1/mu1)
-#
-#    q_j is computed from the zero-profit formula SCALED by a correction
-#    factor (ss.q_j_correction) that ensures the formula reproduces
-#    the steady-state housing prices exactly.
+#    Matches the steady-state formula in steady_state.py (line ~620).
 # ==========================================================================
 
 @nb.njit
 def construction_firm(par, ini, ss, rK, w, IH_u, IH_r,
                       q_u, q_r, K_u, L_u, K_r, L_r):
-    """Corrected construction firm with scaled zero-profit pricing."""
+    """Zero-profit construction with Cobb-Douglas in (K, L, X).
+
+    Production:  IH_j = K_j^mu1 * L_j^mu2 * X_j^(1-mu1-mu2)
+    FOCs:        K_j  = q_j * mu1 * IH_j / rK
+                 L_j  = q_j * mu2 * IH_j / w
+    Combining gives q_j as a function of IH_j, rK, w, X_j.
+    """
 
     mu_1 = par.mu_1
     mu_2 = par.mu_2
@@ -72,29 +70,20 @@ def construction_firm(par, ini, ss, rK, w, IH_u, IH_r,
     IH_u_safe = np.maximum(IH_u, 1e-12)
     IH_r_safe = np.maximum(IH_r, 1e-12)
 
-    # a. Housing prices from scaled zero-profit formula
-    #    Correct formula: q = (IH * (rK/mu1)^(mu1/c) * (w/mu2)^(mu2/c) / X)^(c/(mu1+mu2))
-    #    Scaled by ss.q_*_correction so that q = q_SS at steady state.
-    q_u_raw = (IH_u_safe * (rK / mu_1) ** (mu_1 / c)
+    # a. Housing prices from zero-profit + FOC (same formula as ss.q_u_model)
+    q_u[:] = ((IH_u_safe * (rK / mu_1) ** (mu_1 / c)
                           * (w  / mu_2) ** (mu_2 / c)
-                          / par.X_u) ** (c / (mu_1 + mu_2))
-    q_u[:] = ss.q_u_correction * q_u_raw
+                          * par.X_u)) ** (c / (mu_1 + mu_2))
 
-    q_r_raw = (IH_r_safe * (rK / mu_1) ** (mu_1 / c)
+    q_r[:] = ((IH_r_safe * (rK / mu_1) ** (mu_1 / c)
                           * (w  / mu_2) ** (mu_2 / c)
-                          / par.X_r) ** (c / (mu_1 + mu_2))
-    q_r[:] = ss.q_r_correction * q_r_raw
+                          * par.X_r)) ** (c / (mu_1 + mu_2))
 
-    # b. Labor from L FOC (matches SS derivation)
+    # b. Factor demands from FOCs
+    K_u[:] = q_u * mu_1 * IH_u_safe / rK
+    K_r[:] = q_r * mu_1 * IH_r_safe / rK
     L_u[:] = q_u * mu_2 * IH_u_safe / w
     L_r[:] = q_r * mu_2 * IH_r_safe / w
-
-    # c. Capital from production function (matches SS derivation)
-    #    K_j = (IH_j / (L_j^mu2 * X_j^c))^(1/mu1)
-    L_u_safe = np.maximum(L_u, 1e-15)
-    L_r_safe = np.maximum(L_r, 1e-15)
-    K_u[:] = (IH_u_safe / (L_u_safe ** mu_2 * par.X_u ** c)) ** (1.0 / mu_1)
-    K_r[:] = (IH_r_safe / (L_r_safe ** mu_2 * par.X_r ** c)) ** (1.0 / mu_1)
 
 
 # ==========================================================================
