@@ -1,0 +1,405 @@
+"""household_problem.py
+
+DC-EGM solver for discrete housing choice integrated with GE framework.
+Adapted from housing_simple.py (Iskhakov et al., 2017).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy.stats import norm
+import matplotlib.pyplot as plt
+from types import SimpleNamespace
+
+
+class HousingModel:
+"""Consumption-savings model with discrete housing choice (DC-EGM)."""
+
+def __init__(self, model=None):
+    """Initialize from GE model or standalone."""
+    if model is not None:
+        self.par = model.par
+        self.ss = model.ss
+        self.sol = model.sol
+        self.model_ge = model
+    else:
+        self.par = SimpleNamespace()
+        self.ss = SimpleNamespace()
+        self.sol = SimpleNamespace()
+        self.model_ge = None
+
+        
+
+def solve_dcegm(self):
+    """Solve household problem backwards using DC-EGM."""
+
+    # ALGORITHM 1: Backward iteration over time and housing states
+    # (Productivity shocks are integrated over numerically in Algorithm 2)
+    par = self.par
+        
+    # a. Extracting dimensions of grids and time
+    Na = par.a_grid.size if hasattr(par, 'a_grid') else par.Na
+    T = par.T
+        
+    # b. Accessing prices from steady state or parameters
+    r = self.ss.r if hasattr(self.ss, 'r') else par.r
+    w = self.ss.w if hasattr(self.ss, 'w') else 1.0
+    q_u = self.ss.q_u if hasattr(self.ss, 'q_u') else par.q_u
+    q_r = self.ss.q_r if hasattr(self.ss, 'q_r') else par.q_r
+        
+    # c. Savings grid and numerical quadrature to integrate over income shock
+    savingsgrid = par.a_grid if hasattr(par, 'a_grid') else np.linspace(0.0, par.mmax, par.Na)
+    quadp = np.linspace(0.5 / par.expn, 1.0 - 0.5 / par.expn, par.expn)
+    quadw = np.ones(par.expn) / par.expn
+    quadstnorm = norm.ppf(quadp)
+
+    # d. Local storage for policy and value functions indexed by [idc][it], where idc is the CURRENT housing state (0=rural, 1=urban)
+    # Initialize as dictionaries for robustness
+    policy = {0: {}, 1: {}}
+    value = {0: {}, 1: {}}
+
+    # e. Loop backwards over time from T-1 to 0
+    for it in range(T - 1, -1, -1):
+            
+        # o. In the terminal period, households consume everything they have
+        if it == T - 1:
+            for idc in range(2):
+                policy[idc][it] = {
+                    "m": np.array([0.0, par.mmax]),
+                    "c": np.array([0.0, par.mmax]),
+                    "pr_rural": np.array([0.5, 0.5]),
+                }
+                value[idc][it] = {
+                    "m": np.array([0.0, par.mmax]), 
+                    "v": np.array([0.0, np.nan])
+                }
+            continue
+
+        # oo. Periods before T-1: solve for each current housing state
+        for idc in range(2):  # current housing state (0=rural, 1=urban)
+                
+            c_endog = [] # Storage for endogenous grid policies
+            m_endog = []
+            v_endog = []
+            pr_rural_endog = []  # Store average choice probabilities
+                
+            # ALGORITHM 2: Loop over savings grid (EGM)
+            for ia, a in enumerate(savingsgrid):
+                rhs = 0.0
+                ev_next = 0.0
+                pr_rural_avg = 0.0  # Average over shocks
+                    
+                # ALGORITHM 2.2: Numerical integration over productivity and income shocks
+                for ie in range(par.expn):
+                    shock = quadstnorm[ie] * par.sigma_psi
+                        
+                    # i. For this (savings, shock), compute values for all potential housing choices at t+1
+                    w1_choices = []
+                    v_next_choices = []
+                    c_next_choices = []
+                        
+                    # ii. Compute cash-on-hand, value, and consumption at t+1 for both housing choices (idc_next = 0 or 1)
+                    for idc_next in range(2):
+                        # Next period cash-on-hand if we choose idc_next
+                        w1 = self._budget(it, a, shock, idc, idc_next, r)
+                        w1 = max(par.cfloor, w1)
+                            
+                        # Value and consumption at t+1 with housing choice idc_next
+                        # Check that next period policy has been computed (should exist in backward iteration)
+                        if it + 1 not in policy[idc_next]:
+                            raise RuntimeError(f"ERROR: policy[{idc_next}][{it + 1}] does not exist. it={it}, T={T}")
+                                
+                        v1 = self._value_function(idc_next, it + 1, w1, value)
+                        c1 = np.interp(w1, policy[idc_next][it + 1]["m"], 
+                                      policy[idc_next][it + 1]["c"])
+                            
+                        w1_choices.append(w1)
+                        v_next_choices.append(v1)
+                        c_next_choices.append(c1)
+                        
+                    # iii. Compute choice probabilities given cash-on-hand
+                    v_array = np.array([[v_next_choices[0]], [v_next_choices[1]]])
+                    pr_rural = self._chpr(v_array)[0]  # t+1 choice probability of rural housing (based on next period's wealth)
+                    pr_urban = 1.0 - pr_rural
+                        
+                    # iv. Expected value at t+1
+                    mu_rural = self._mutil(c_next_choices[0], 0)
+                    mu_urban = self._mutil(c_next_choices[1], 1)
+                    exp_mu = pr_rural * mu_rural + pr_urban * mu_urban
+                    exp_v = self._logsum(v_array)[0]
+                        
+                    # v. Add to integral (quadrature)
+                    rhs += quadw[ie] * exp_mu * (1.0 + r)
+                    ev_next += quadw[ie] * exp_v
+                    pr_rural_avg += quadw[ie] * pr_rural
+                    
+                # b. Store today's cash-on-hand and consumption from Euler equation on endogenous grid
+                c_today = self._imutil(par.beta * rhs)
+                m_today = a + c_today # Endogenous grid: m = a + c
+                v_today = self._util(c_today, idc) + par.beta * ev_next # Value today (idc: 0=rural, 1=urban)
+                
+                c_endog.append(c_today)
+                m_endog.append(m_today)
+                v_endog.append(v_today)
+                pr_rural_endog.append(pr_rural_avg)
+                
+            # Store policy and value (add boundary at m=0 with c=0)
+            policy[idc][it] = {
+                "m": np.concatenate(([0.0], m_endog)),
+                "c": np.concatenate(([0.0], c_endog)),
+                "pr_rural": np.concatenate(([pr_rural_endog[0] if len(pr_rural_endog) > 0 else 0.5], pr_rural_endog)),
+            }
+                
+            value[idc][it] = {
+                "m": np.concatenate(([0.0], m_endog)),
+                "v": np.concatenate(([v_endog[0] if len(v_endog) > 0 else 0.0], v_endog)),
+            }
+        
+    # f. Store solution
+    self.policy = policy
+    self.value = value
+    return policy, value
+
+
+
+
+
+
+
+
+
+# --- preferences ---
+def _util(self, consumption, housing_type):
+    par = self.par
+
+    # a. utility from consumption
+    housing = par.h_u if housing_type == 1 else par.h_r
+    if par.rho == 1:
+        u_c = np.log(np.maximum(consumption, par.cfloor))
+    else:
+        u_c = (np.power(np.maximum(consumption, par.cfloor), 1 - par.rho) - 1) / (1 - par.rho)
+
+    # b. utility from housing
+    if par.gamma == 1:
+        u_h = np.log(housing)
+    else:
+        u_h = (np.power(housing, 1 - par.gamma) - 1) / (1 - par.gamma)
+    u = u_c + u_h
+    
+    if housing_type == 1:
+        u = u + par.kappa
+
+    return u
+
+def _mutil(self, consumption, housing_type):
+    par = self.par
+
+    # a. marginal utility of consumption
+    if par.rho == 1:
+        mu = 1.0 / np.maximum(consumption, par.cfloor)
+    else:
+        mu = np.power(np.maximum(consumption, par.cfloor), -par.rho)
+
+    return mu
+
+def _imutil(self, mu):
+    par = self.par
+
+    # inverse of marginal utility
+    if par.rho == 1:
+        return 1.0 / mu
+    return np.power(mu, -1.0 / par.rho)
+
+def _income(self, it, shock):
+    par = self.par
+    age = it + 19
+    return np.exp(par.inc0 + par.inc1 * age - par.inc2 * age * age + shock)
+
+def _adjustment_cost(self, housing_type_prev, housing_type_new, q_u, q_r):
+    par = self.par
+    if housing_type_prev == housing_type_new:
+        return 0.0
+    else:
+        return par.zeta * (par.h_u * q_u + par.h_r * q_r)
+
+def _budget(self, it, savings, shocks, housing_type_prev, housing_type_new, r):
+    par = self.par
+    ss = self.ss
+        
+    # Get prices
+    q_u = ss.q_u if hasattr(ss, 'q_u') else par.q_u
+    q_r = ss.q_r if hasattr(ss, 'q_r') else par.q_r
+        
+    # Compute next period cash-on-hand: (1+r)*a + y - adjustment_cost
+    base = (1.0 + r) * savings
+    inc = self._income(it + 1, shocks)
+
+    # Subtract adjustment cost if moving between housing types
+    if housing_type_prev is not None and housing_type_new is not None:
+        adj_cost = self._adjustment_cost(housing_type_prev, housing_type_new, q_u, q_r)
+        return base + inc - adj_cost
+    else:
+        return base + inc
+
+# --- choice probabilities ---
+def _logsum(self, x):
+    par = self.par
+
+    # a. checks if sigma is large enough
+    if par.sigma <= np.finfo(float).eps:
+        return np.max(x, axis=0)
+        
+    # b. computes log-sum-exp
+    mx = np.max(x, axis=0)
+    return mx + par.sigma * np.log(np.sum(np.exp((x - mx) / par.sigma), axis=0))
+
+def _chpr(self, x):
+    par = self.par
+
+    if par.sigma <= np.finfo(float).eps:
+        return (np.argmax(x, axis=0) == 0).astype(float)
+    mx = np.max(x, axis=0)
+
+    # a. probability of first row, x shape (2, ...)
+    ex = np.exp((x - mx) / par.sigma)
+    return ex[0] / np.sum(ex, axis=0)
+
+def _value_function(self, idc, it, x, value):
+    par = self.par
+
+    # idc: housing state at period it (0-based)
+    vf = value[idc][it]
+    if vf is None or len(vf["m"]) < 2:
+        raise ValueError(f"Value function not available for idc={idc}, t={it}")
+    x = np.asarray(x)
+    res = np.empty_like(x, dtype=float)
+    m_grid = vf["m"]
+    v_grid = vf["v"]
+    T = par.T if hasattr(par, 'T') else par.Tbar
+    mask = (x < m_grid[1]) | (it == T - 1)
+    # For points below grid, use flow utility plus continuation value
+    res[mask] = self._util(x[mask], idc + 1) + par.beta * v_grid[0]
+    res[~mask] = np.interp(x[~mask], m_grid, v_grid)
+    return res
+
+
+
+
+
+#################################
+# --- GE Framework Interface ---#
+#################################
+
+def solve_hh_backwards(model):
+"""
+Solve household problem and map to GE framework output arrays.
+    
+Parameters:
+- model: GE model instance with par, ss, sol namespaces
+"""
+    
+# Create solver instance
+hh_model = HousingModel(model)
+    
+# Solve DC-EGM
+policy, value = hh_model.solve_dcegm()
+
+# Store full solution for plotting/diagnostics
+model.ss.hh_policy = policy
+model.ss.hh_value = value
+model.ss.hh_model = hh_model
+    
+# Map to GE framework output arrays
+_map_to_ge_arrays(model, hh_model, policy, value)
+
+
+
+
+
+
+def _map_to_ge_arrays(model, hh_model, policy, value):
+"""
+Map DC-EGM solution (policy/value dicts) to GE framework grid arrays.
+    
+Includes housing state dimension to properly track which state agents are in.
+Policy is indexed by [idc][it] (no productivity dimension - solved for representative agent).
+Replicate across Nz types for GE framework.
+    
+Parameters:
+- model: GE model instance
+- hh_model: HousingModel instance with helper functions
+- policy: policy[idc][it] dict arrays
+- value: value[idc][it] dict arrays
+"""
+    
+par = model.par
+ss = model.ss
+    
+# Extract dimensions
+Nfix = par.Nfix if hasattr(par, 'Nfix') else 1
+Nz = par.Nz if hasattr(par, 'Nz') else 1
+Na = par.a_grid.size if hasattr(par, 'a_grid') else par.Na
+Nh = 2  # number of housing states (0=rural, 1=urban)
+    
+# Grids
+a_grid = par.a_grid if hasattr(par, 'a_grid') else np.linspace(0.0, par.mmax, par.Na)
+m_grid = par.m_grid if hasattr(par, 'm_grid') else a_grid.copy()
+    
+# Create/reinitialize output arrays with housing state dimension: (Nfix, Nz, Nh, Na)
+model.sol.a = np.zeros((Nfix, Nz, Nh, Na))
+model.sol.c = np.zeros((Nfix, Nz, Nh, Na))
+model.sol.pr_urban = np.zeros((Nfix, Nz, Nh, Na))
+model.sol.pr_rural = np.zeros((Nfix, Nz, Nh, Na))
+model.ss.vbeg_a = np.zeros((Nfix, Nz, Nh, Na))
+    
+# Populate output arrays (replicate single solution across all productivity types)
+for i_fix in range(Nfix):
+    for i_z in range(Nz):
+        for idc in range(Nh):  # current housing state
+                
+            # Use policy from early periods (close to infinite-horizon steady state)
+            # In a finite-lived model with T=100, early-period policies should converge to steady-state
+            it = 1 if hasattr(par, 'T') and par.T > 10 else 0
+                
+            # DEBUG: Check if policy exists for this time period
+            if idc not in policy or it not in policy[idc]:
+                print(f"ERROR: policy[{idc}][{it}] does not exist!")
+                print(f"  Available idc keys: {list(policy.keys())}")
+                if idc in policy:
+                    print(f"  Available it keys for idc={idc}: {list(policy[idc].keys())}")
+                continue
+                
+            pol = policy[idc][it]
+            vf = value[idc][it]
+                
+            # DEBUG: Check structure of policy
+            if not pol or "m" not in pol or len(pol["m"]) == 0:
+                print(f"ERROR: policy[{idc}][{it}] is malformed!")
+                print(f"  Keys: {list(pol.keys())}")
+                print(f"  m length: {len(pol['m']) if 'm' in pol else 'N/A'}")
+                continue
+                
+            print(f"DEBUG _map_to_ge_arrays: Interpolating idc={idc}, it={it}")
+            print(f"  pol['m'] range: [{pol['m'].min():.4f}, {pol['m'].max():.4f}] (len={len(pol['m'])})")
+            print(f"  pol['c'] range: [{pol['c'].min():.4f}, {pol['c'].max():.4f}]")
+                
+            # Interpolate policy onto regular grid
+            for i_a in range(Na):
+                m_val = m_grid[i_a]
+                    
+                c_val = np.interp(m_val, pol["m"], pol["c"])
+                pr_rural = np.interp(m_val, pol["m"], pol["pr_rural"])
+                v_val = np.interp(m_val, vf["m"], vf["v"])
+
+                a_val = m_val - c_val
+                pr_urban = 1.0 - pr_rural
+                    
+                # Store in output arrays
+                model.sol.c[i_fix, i_z, idc, i_a] = c_val
+                model.sol.a[i_fix, i_z, idc, i_a] = a_val
+                model.sol.pr_urban[i_fix, i_z, idc, i_a] = pr_urban
+                model.sol.pr_rural[i_fix, i_z, idc, i_a] = pr_rural
+                
+            print(f"  Stored: model.sol.a[{i_fix}, {i_z}, {idc}, :] min={model.sol.a[i_fix, i_z, idc, :].min():.4f}, max={model.sol.a[i_fix, i_z, idc, :].max():.4f}")
+            model.ss.vbeg_a[i_fix, i_z, idc, i_a] = v_val
+                
